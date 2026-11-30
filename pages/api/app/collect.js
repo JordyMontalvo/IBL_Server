@@ -82,7 +82,7 @@ const handler = async (req, res) => {
       user_id: user.id,
       type:  'out',
       value:  amount,
-      name:  'collect',
+      name:  cash ? 'collect' : 'collect-cash',
       desc,
       collectId: id,
     })
