@@ -153,14 +153,6 @@ export default async (req, res) => {
 
     let transactions = []
     let amounts
-    let c = price
-
-    // pago mixto: si el saldo no cubre el total, el resto debe pagarse por banco o efectivo
-    const pool = Math.max(balance, 0) + Math.max(_balance, 0)
-    const pending_c = check ? Math.max(price - pool, 0) : price
-    if (pending_c > 0 && !pay_method) {
-      return res.json(error('El saldo no cubre el total. Elige transferencia o efectivo para el resto.'))
-    }
 
     if(check) {
 
