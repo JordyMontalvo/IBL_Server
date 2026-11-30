@@ -3,7 +3,7 @@ const cors = require('micro-cors')()
 import db  from "../../../components/db"
 import lib from "../../../components/lib"
 
-const { User, Session, Transaction } = db
+const { User, Session, Transaction, Collect } = db
 const { error, success } = lib
 // const { error, success, model } = lib
 
@@ -30,8 +30,24 @@ const transactions = async (req, res) => {
   let transactions = await Transaction.find({ user_id: user.id })
   console.log({ transactions })
 
+  const collects = await Collect.find({ userId: user.id })
+  const collectMap = new Map(collects.map(c => [c.id, c]))
 
   transactions = transactions.map(a => {
+
+    if(!a.name && a.collectId) {
+      const c = collectMap.get(a.collectId)
+      if(c && !c.cash) {
+        a.name = 'collect-cash'
+      } else {
+        a.name = 'collect'
+      }
+    } else if(a.name == 'collect' && a.collectId) {
+      const c = collectMap.get(a.collectId)
+      if(c && !c.cash) {
+        a.name = 'collect-cash'
+      }
+    }
 
     if(a._user_id) {
 
