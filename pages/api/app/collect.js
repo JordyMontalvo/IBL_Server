@@ -55,6 +55,9 @@ const handler = async (req, res) => {
 
     const { cash, bank, account, account_type, amount, desc, office } = req.body
 
+    // cash withdrawals are disabled: only bank account (cash: true)
+    if(cash !== true) return res.json(error('cash withdrawal disabled'))
+
     // validate ammount
     if(amount > balance) return res.json(error('amount exceeds the balance'))
 
@@ -82,7 +85,7 @@ const handler = async (req, res) => {
       user_id: user.id,
       type:  'out',
       value:  amount,
-      name:  cash ? 'collect' : 'collect-cash',
+      name:  'collect',
       desc,
       collectId: id,
     })
