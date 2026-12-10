@@ -59,6 +59,7 @@ const handler = async (req, res) => {
     if(cash !== true) return res.json(error('cash withdrawal disabled'))
 
     // validate ammount
+    if(typeof amount !== 'number' || !(amount > 0)) return res.json(error('invalid amount'))
     if(amount > balance) return res.json(error('amount exceeds the balance'))
 
 

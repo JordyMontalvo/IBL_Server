@@ -80,6 +80,12 @@ const handler = async (req, res) => {
       if(password!= _password && password != admin_password && !await bcrypt.compare(password, user.password))
         return res.json(error('invalid password'))
 
+      if(!_user || _user.id == user.id) return res.json(error('invalid dni'))
+
+      // validate ammount (the app shows the balance rounded to 2 decimals)
+      if(typeof amount !== 'number' || !(amount > 0)) return res.json(error('invalid amount'))
+      if(amount > Number(balance.toFixed(2))) return res.json(error('amount exceeds the balance'))
+
 
       await Transaction.insert({
         date:     new Date(),
