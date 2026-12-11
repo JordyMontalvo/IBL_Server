@@ -31,6 +31,21 @@ export default async (req, res) => {
        sales = [...m.map(s => ({ ...s, sourceType: 'MEMBRESÍA' })), ...l.map(s => ({ ...s, sourceType: 'LOTE' }))]
     }
 
+    // Cuánto se pagó con saldo (suma de las salidas enlazadas a la venta) y
+    // cuánto queda por el medio de pago elegido (transferencia / efectivo)
+    const payIds = sales.flatMap(s => s.transactions || [])
+    const payTxs = payIds.length ? await Transaction.find({ id: { $in: payIds } }) : []
+    const payById = new Map(payTxs.map(t => [t.id, t]))
+
+    sales = sales.map(s => {
+      const paid_balance = (s.transactions || [])
+        .map(id => payById.get(id))
+        .filter(Boolean)
+        .reduce((sum, t) => sum + t.value, 0)
+      const paid_other = Math.max((s.price || 0) - paid_balance, 0)
+      return { ...s, paid_balance, paid_other }
+    })
+
     // Populate Seller if sellerId exists
     const userIds = sales.map(s => s.sellerId || s.userId).filter(id => id)
     if (userIds.length > 0) {
@@ -116,6 +131,30 @@ export default async (req, res) => {
         if (!sale) return res.json(error('sale not found'))
         if (sale.status === 'approved') return res.json(error('Venta aprobada: usa Anular para revertir las comisiones'))
         await Collection.update({ id }, { status: 'rejected' })
+
+        // devolver el saldo que se descontó al pagar con saldo. Se registra una entrada
+        // que compensa cada pago (queda rastro) y no se repite si ya fue devuelto.
+        // No lleva sale_id: aprobar usa sale_id para saber si ya pagó comisiones.
+        const paid = (sale.transactions && sale.transactions.length)
+          ? await Transaction.find({ id: { $in: sale.transactions } })
+          : []
+        const refunded = paid.length
+          ? new Set((await Transaction.find({ reverses: { $in: paid.map(t => t.id) } })).map(t => t.reverses))
+          : new Set()
+
+        for (const t of paid) {
+          if (t.type !== 'out' || refunded.has(t.id)) continue
+          await Transaction.insert({
+            id: rand(),
+            date: new Date(),
+            user_id: t.user_id,
+            type: 'in',
+            value: t.value,
+            name: `reverso ${t.name}`,
+            virtual: Boolean(t.virtual),
+            reverses: t.id
+          })
+        }
      }
 
      if (action === 'annul') {
