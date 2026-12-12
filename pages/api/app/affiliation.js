@@ -98,70 +98,46 @@ export default async (req, res) => {
     let transactions = []
     let amounts
 
-    if(!check) {
+    // Pago con saldo + registro de la afiliación, con la cuenta bloqueada: el saldo se calcula y se
+    // descuenta en la misma operación y, si guardar la afiliación falla, el descuento se deshace.
+    const response = await lib.withLock(User, user.id, async () => {
+      let payment = null
 
-      const price = plan.amount
-
-      const a = _balance < price ? _balance : price
-      const r = (price - _balance) > 0 ? price - _balance : 0
-      const b = balance < r ? balance : r
-      const c = price - a - b
-      console.log({ a, b, c })
-
-      const id1 = rand()
-      const id2 = rand()
-
-      amounts = [a, b, c]
-
-      if(a) {
-        transactions.push(id1)
-
-        await Transaction.insert({
-          id:      id1,
-          date:    new Date(),
-          user_id:  user.id,
-          type:   'out',
-          value:   a,
-          name:   'affiliation',
-          virtual: true,
-        })
+      if(!check) {
+        payment = await lib.payWithBalance(Transaction, user.id, plan.amount, 'affiliation')
+        transactions = payment.ids
+        amounts = payment.amounts
+        console.log({ a: amounts[0], b: amounts[1], c: amounts[2] })
       }
 
-      if(b) {
-        transactions.push(id2)
+      try {
+        await Affiliation.insert({
+          id:     rand(),
+          date:   new Date(),
+          userId: user.id,
+          products,
+          plan,
+          voucher,
+          office,
+          status: 'pending',
+          delivered: false,
 
-        await Transaction.insert({
-          id:      id2,
-          date:    new Date(),
-          user_id:  user.id,
-          type:   'out',
-          value:   b,
-          name:   'affiliation',
-          virtual: false,
+          transactions,
+          amounts,
+
+          pay_method,
+          bank,
+          voucher_date: date,
+          voucher_number,
         })
+      } catch(e) {
+        if(payment) await payment.rollback()
+        throw e
       }
-    }
 
-    await Affiliation.insert({
-      id:     rand(),
-      date:   new Date(),
-      userId: user.id,
-      products,
-      plan,
-      voucher,
-      office,
-      status: 'pending',
-      delivered: false,
-
-      transactions,
-      amounts,
-
-      pay_method,
-      bank,
-      voucher_date: date,
-      voucher_number,
+      return success()
     })
 
-    return res.json(success())
+    return res.json(response)
   }
 }

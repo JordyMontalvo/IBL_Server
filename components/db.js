@@ -85,6 +85,27 @@ class User {
     await db.collection('users').update(query, { $inc: values }, { multi: true })
     return client.close()
   }
+
+  // candado por cuenta: se toma en una sola operación, solo si está libre o si ya venció
+  async lock(id, token, staleBefore) {
+    const client = new Client(URL, { useUnifiedTopology: true })
+    const conn = await client.connect()
+    const db = conn.db(name)
+    const result = await db.collection('users').updateOne(
+      { id, $or: [{ op_lock: null }, { 'op_lock.at': { $lt: staleBefore } }] },
+      { $set: { op_lock: { token, at: new Date() } } }
+    )
+    await client.close()
+    return result.modifiedCount === 1
+  }
+
+  async unlock(id, token) {
+    const client = new Client(URL, { useUnifiedTopology: true })
+    const conn = await client.connect()
+    const db = conn.db(name)
+    await db.collection('users').updateOne({ id, 'op_lock.token': token }, { $unset: { op_lock: '' } })
+    return client.close()
+  }
 }
 
 class Session {

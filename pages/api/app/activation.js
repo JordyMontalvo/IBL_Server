@@ -131,8 +131,38 @@ export default async (req, res) => {
       }
     }
 
-    // console.log({ products })
-    const points = products.reduce((a, b) => a + b.points * b.total, 0)
+    // el precio y los puntos salen de la base: no se confía en lo que envía la pantalla
+    const catalog = await Product.find({ deleted: { $ne: true } })
+    const items = []
+
+    for (const item of (products || [])) {
+      const doc = catalog.find(p => p.id === item.id)
+
+      if (!(item.total > 0)) {
+        items.push(item)
+        continue
+      }
+
+      const allowed = doc && (user.activated || doc.type != 'Promoción')
+      if (!allowed || !Number.isInteger(Number(item.total)) || !(Number(doc.price) >= 0)) {
+        return res.json(error('El producto ya no está disponible. Actualiza la página.'))
+      }
+
+      items.push({
+        ...item,
+        name:   doc.name,
+        type:   doc.type,
+        price:  Number(doc.price),
+        points: Number(doc.points) || 0,
+        total:  Number(item.total),
+      })
+    }
+
+    products = items.map(p => p.total > 0 ? p : { ...p, total: 0 })
+
+    if (!products.some(p => p.total > 0)) return res.json(error('Seleccione productos'))
+
+    const points = products.reduce((a, b) => a + (b.total ? b.points * b.total : 0), 0)
     // const points = products.reduce((a, b) => a + (b.val ? b.val : b.price) * b.total, 0)
 
     const total  = products.reduce((a, b) => a + b.total, 0)
@@ -140,7 +170,7 @@ export default async (req, res) => {
     // console.log({ _total })
 
 
-    let price = products.reduce((a, b) => a + b.price * b.total, 0)
+    const price = lib.money(products.reduce((a, b) => a + (b.total ? b.price * b.total : 0), 0))
 
     // let __total = _total
     // if(__total % 2) {
@@ -151,78 +181,75 @@ export default async (req, res) => {
     // console.log({ desc })
     // price = price - desc
 
+    // solo se usa el saldo si la persona marcó la casilla
+    const useBalance = check === true
+
     let transactions = []
     let amounts
+    let c = price // lo que queda por pagar después de usar el saldo
 
-    if(check) {
+    // Pago con saldo + registro de la activación, con la cuenta bloqueada: el saldo se calcula y
+    // se descuenta en la misma operación y, si guardar la activación falla, el descuento se deshace.
+    const response = await lib.withLock(User, user.id, async () => {
+      let payment = null
 
-      const a = _balance < price ? _balance : price
-      const r = (price - _balance) > 0 ? price - _balance : 0
-      const b = balance < r ? balance : r
-      c = price - a - b
-      // console.log({ a, b, c })
-      const id1 = rand()
-      const id2 = rand()
-
-      amounts = [a, b, c]
-
-      if(a) {
-        transactions.push(id1)
-
-        await Transaction.insert({
-          id:      id1,
-          date:    new Date(),
-          user_id:  user.id,
-          type:   'out',
-          value:   a,
-          name:   'activation',
-          virtual: true,
-        })
+      if(useBalance) {
+        payment = await lib.payWithBalance(Transaction, user.id, price, 'activation')
+        transactions = payment.ids
+        amounts = payment.amounts
+        c = payment.amounts[2]
       }
 
-      if(b) {
-        transactions.push(id2)
+      const method = c > 0 && ['bank', 'cash'].includes(pay_method) ? pay_method : null
 
-        await Transaction.insert({
-          id:      id2,
-          date:    new Date(),
-          user_id:  user.id,
-          type:   'out',
-          value:   b,
-          name:   'activation',
-          virtual: false,
-        })
+      if(c > 0 && !method) {
+        if(payment) await payment.rollback()
+        return error(useBalance
+          ? 'El saldo no cubre el total. Elige transferencia o efectivo para pagar el resto.'
+          : 'Seleccione Medio de Pago')
       }
-    }
 
-    const isFullBalance = check && c === 0
-    const status = isFullBalance ? 'approved' : 'pending'
+      // los datos del comprobante solo se guardan si de verdad se paga por transferencia
+      const byBank = method === 'bank'
+      const status = (useBalance && c === 0) ? 'approved' : 'pending'
 
-    // save new activation
-    await Activation.insert({
-      id:     rand(),
-      date:   new Date(),
-      userId: user.id,
-      products,
-      price,
-      points,
-      total,
-      // _total,
-      check,
-      voucher,
-      voucher2: voucher2 || null,
-      transactions,
-      amounts: amounts || [0, 0, price],
-      office,
-      status,
-      delivered: false,
+      try {
+        // save new activation
+        await Activation.insert({
+          id:     rand(),
+          date:   new Date(),
+          userId: user.id,
+          products,
+          price,
+          points,
+          total,
+          // _total,
+          check: useBalance,
+          voucher: c > 0 ? voucher || null : null,
+          voucher2: c > 0 ? voucher2 || null : null,
+          transactions,
+          amounts: amounts || [0, 0, price],
+          office,
+          status,
+          delivered: false,
 
-      pay_method,
-      bank,
-      voucher_date: date,
-      voucher_number,
-      voucher_number2: voucher_number2 || null,
+          pay_method: method,
+          bank: byBank ? bank : null,
+          voucher_date: byBank ? date : null,
+          voucher_number: byBank ? voucher_number : null,
+          voucher_number2: byBank ? voucher_number2 || null : null,
+        })
+      } catch(e) {
+        if(payment) await payment.rollback()
+        throw e
+      }
+
+      return success()
     })
+
+    if(response.error) return res.json(response)
+
+    const isFullBalance = useBalance && c === 0
 
     if (isFullBalance) {
       let closuresToAdd = 0

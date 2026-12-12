@@ -1,8 +1,8 @@
 import db  from "../../../components/db"
 import lib from "../../../components/lib"
 
-const { User, Session, Membership, Lot, Transaction, Office, Activation, Affiliation } = db
-const { error, success, midd, rand, acum } = lib
+const { User, Session, Membership, Lot, Transaction, Office, Activation, Affiliation, Product } = db
+const { error, success, midd, rand } = lib
 
 // mes de la venta ("YYYY-MM") en hora de Perú
 function periodOf(date) {
@@ -36,19 +36,6 @@ export default async (req, res) => {
 
   const user = await User.findOne({ id: session.id })
   
-  // Calculate balance for payment
-  const transactions = await Transaction.find({ user_id: user.id, virtual: { $in: [null, false] } })
-  const _transactions = await Transaction.find({ user_id: user.id, virtual: true })
-
-  const ins = acum(transactions, { type: 'in' }, 'value')
-  const outs = acum(transactions, { type: 'out' }, 'value')
-  const _ins = acum(_transactions, { type: 'in' }, 'value')
-  const _outs = acum(_transactions, { type: 'out' }, 'value')
-
-  const balance = ins - outs
-  const _balance = _ins - _outs
-
-
   // historial de ventas: membresías vendidas personalmente por el socio
   if (req.method == 'GET') {
     const sellerIds = [user.id, String(user.id)]
@@ -114,6 +101,9 @@ export default async (req, res) => {
       buyerData 
     } = req.body
 
+    // solo se usa el saldo si la persona marcó la casilla
+    const useBalance = check === true
+
     if (pay_method === 'bank' && voucher2 && !voucher_number2) {
       return res.json(error('Falta el número de operación del segundo comprobante de pago.'))
     }
@@ -143,11 +133,19 @@ export default async (req, res) => {
     }
 
     // Find the product being purchased (assuming single product selection enforcement in UI)
-    const product = products.find(p => p.total > 0)
-    
-    if (!product) return res.json(error('No product selected'))
+    const selected = (products || []).find(p => p.total > 0)
 
-    const productType = product.type.toUpperCase()
+    if (!selected) return res.json(error('No product selected'))
+
+    // el precio, los puntos y el tipo salen de la base: no se confía en lo que envía la pantalla
+    const product = await Product.findOne({ id: selected.id, deleted: { $ne: true } })
+    const quantity = Number(selected.total)
+
+    if (!product || !Number.isInteger(quantity) || !(Number(product.price) > 0)) {
+      return res.json(error('El producto ya no está disponible. Actualiza la página.'))
+    }
+
+    const productType = String(product.type).toUpperCase()
     let type = null
     
     if (productType === 'TERRENO' || productType === 'LOTE') {
@@ -163,89 +161,83 @@ export default async (req, res) => {
 
     const Collection = type === 'LOTE' ? Lot : Membership
 
-    // evita reenvíos: misma venta (comprador + producto) en los últimos 10 minutos
-    if (buyerData && buyerData.dni) {
-      const since = new Date(Date.now() - 10 * 60 * 1000)
-      const recent = await Collection.find({
-        'buyer.dni': buyerData.dni,
-        productId: product.id,
-        status: { $in: ['pending', 'approved'] },
-      })
-      if (recent.some(r => new Date(r.date) >= since)) {
-        return res.json(error('Ya se registró una venta igual hace pocos minutos. Revisa tus ventas antes de enviarla de nuevo.'))
-      }
-    }
+    const price = lib.money(Number(product.price) * quantity)
+    const points = (Number(product.points) || 0) * quantity
 
-    const price = product.price * product.total
-    const points = product.points * product.total
-
-    // Handle Balance Payment
-    let paymentTransactions = []
-    
-    if (check) {
-      const a = _balance < price ? _balance : price
-      const r = (price - _balance) > 0 ? price - _balance : 0
-      const b = balance < r ? balance : r
-      
-      // We don't really support split payments across virtual/real balance for these sales explicitly in the requirements, 
-      // but keeping logic consistent with activation.js is safer.
-      const id1 = rand()
-      const id2 = rand()
-
-      if (a > 0) {
-        paymentTransactions.push(id1)
-        await Transaction.insert({
-          id: id1,
-          date: new Date(),
-          user_id: user.id,
-          type: 'out',
-          value: a,
-          name: `sale ${type.toLowerCase()}`,
-          virtual: true,
+    // Pago con saldo + registro de la venta, con la cuenta bloqueada: el saldo se calcula y se
+    // descuenta en la misma operación y, si guardar la venta falla, el descuento se deshace.
+    const response = await lib.withLock(User, user.id, async () => {
+      // evita reenvíos: misma venta (comprador + producto) en los últimos 10 minutos.
+      // Va dentro del candado para que dos envíos simultáneos no pasen los dos.
+      if (buyerData && buyerData.dni) {
+        const since = new Date(Date.now() - 10 * 60 * 1000)
+        const recent = await Collection.find({
+          'buyer.dni': buyerData.dni,
+          productId: product.id,
+          status: { $in: ['pending', 'approved'] },
         })
+        if (recent.some(r => new Date(r.date) >= since)) {
+          return error('Ya se registró una venta igual hace pocos minutos. Revisa tus ventas antes de enviarla de nuevo.')
+        }
       }
 
-      if (b > 0) {
-        paymentTransactions.push(id2)
-        await Transaction.insert({
-          id: id2,
+      let payment = null
+
+      if (useBalance) {
+        // en ventas solo se usa el saldo disponible
+        payment = await lib.payWithBalance(Transaction, user.id, price, `sale ${type.toLowerCase()}`, { useVirtual: false })
+      }
+
+      const remaining = payment ? payment.amounts[2] : price
+      const method = remaining > 0 && ['bank', 'cash'].includes(pay_method) ? pay_method : null
+
+      if (remaining > 0 && !method) {
+        if (payment) await payment.rollback()
+        return error(useBalance
+          ? 'El saldo no cubre el total. Elige transferencia o efectivo para pagar el resto.'
+          : 'Seleccione Medio de Pago')
+      }
+
+      // los datos del comprobante solo se guardan si de verdad se paga por transferencia
+      const byBank = method === 'bank'
+
+      try {
+        // Insert Sale Record
+        await Collection.insert({
+          id: rand(),
           date: new Date(),
-          user_id: user.id,
-          type: 'out',
-          value: b,
-          name: `sale ${type.toLowerCase()}`,
-          virtual: false,
+          sellerId: user.id,
+          name: product.name,
+          price,
+          points,
+          voucher: remaining > 0 ? voucher || null : null,
+          voucher2: remaining > 0 ? voucher2 || null : null,
+          status: 'pending',
+          buyer: buyerData,
+          check: useBalance,
+          amounts: payment ? payment.amounts : [0, 0, price],
+          transactions: payment ? payment.ids : [],
+          pay_method: method,
+          bank: byBank ? bank : null,
+          voucher_date: byBank ? date : null,
+          voucher_number: byBank ? voucher_number : null,
+          voucher_number2: byBank ? voucher_number2 || null : null,
+          office,
+          // Store additional product info if needed
+          productId: product.id,
+          productImg: product.img
         })
+      } catch (e) {
+        if (payment) await payment.rollback()
+        throw e
       }
-    }
 
-    // Insert Sale Record
-    await Collection.insert({
-      id: rand(),
-      date: new Date(),
-      sellerId: user.id,
-      name: product.name,
-      price,
-      points,
-      voucher,
-      voucher2: voucher2 || null,
-      status: 'pending',
-      buyer: buyerData,
-      transactions: paymentTransactions,
-      pay_method,
-      bank,
-      voucher_date: date,
-      voucher_number,
-      voucher_number2: voucher_number2 || null,
-      office,
-      // Store additional product info if needed
-      productId: product.id,
-      productImg: product.img
+      return success()
     })
 
     // Update Office Stock (if applicable? Requirement didn't explicitly say Lotes have stock in Office, but let's assume we might need to decrement if it's inventory. 
     // However, Lotes might be unique. For now, skipping stock decrement in Office unless requested, as stock logic in activation.js checks office.products array index which might not match)
 
-    return res.json(success())
+    return res.json(response)
   }
 }

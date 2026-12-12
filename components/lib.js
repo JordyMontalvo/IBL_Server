@@ -64,6 +64,64 @@ class Lib {
     return ret
   }
 
+  money(n) { return Math.round(n * 100) / 100 }
+
+  // Ejecuta fn con la cuenta bloqueada, para que dos operaciones de la misma persona no
+  // gasten el mismo saldo a la vez.
+  async withLock(User, userId, fn) {
+    const token = this.rand()
+
+    for (let attempt = 0; attempt < 10; attempt++) {
+      // un candado de más de 30 s quedó huérfano (el proceso se cortó) y se puede tomar
+      if (await User.lock(userId, token, new Date(Date.now() - 30000))) {
+        try {
+          return await fn()
+        } finally {
+          await User.unlock(userId, token)
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, 300))
+    }
+
+    return this.error('Hay otra operación en curso en tu cuenta. Intenta de nuevo en unos segundos.')
+  }
+
+  // Descuenta del saldo hasta cubrir `price`. Usa primero el saldo no disponible (solo si
+  // useVirtual) y luego el disponible.
+  // Devuelve { ids, amounts: [noDisponible, disponible, restante], rollback }.
+  async payWithBalance(Transaction, userId, price, name, { useVirtual = true } = {}) {
+    const transactions = await Transaction.find({ user_id: userId })
+
+    const balanceOf = (virtual) => this.money(transactions
+      .filter(t => Boolean(t.virtual) === virtual && (t.type === 'in' || t.type === 'out'))
+      .reduce((sum, t) => sum + (t.type === 'in' ? t.value : -t.value), 0))
+
+    const take = (balance, pending) => this.money(Math.max(Math.min(balance, pending), 0))
+
+    const a = useVirtual ? take(balanceOf(true), price) : 0
+    const b = take(balanceOf(false), this.money(price - a))
+    const c = this.money(price - a - b)
+
+    const ids = []
+    const rollback = async () => {
+      for (const id of ids) await Transaction.delete({ id })
+    }
+
+    try {
+      for (const [value, virtual] of [[a, true], [b, false]]) {
+        if (!value) continue
+        const id = this.rand()
+        await Transaction.insert({ id, date: new Date(), user_id: userId, type: 'out', value, name, virtual })
+        ids.push(id)
+      }
+    } catch (e) {
+      await rollback()
+      throw e
+    }
+
+    return { ids, amounts: [a, b, c], rollback }
+  }
+
   async getBalances(Transaction, userId) {
     const transactions = await Transaction.find({ user_id: userId })
     
